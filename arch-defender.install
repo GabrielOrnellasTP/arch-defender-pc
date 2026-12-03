@@ -1,0 +1,19 @@
+post_install() {
+    systemctl daemon-reload
+    printf ">>> Execute 'sudo arch-defender --new' para gerar a linha de base inicial.\n"
+    printf ">>> Ative o servico com: 'sudo systemctl enable --now arch-defender.service'\n"
+}
+
+post_upgrade() {
+    systemctl daemon-reload
+    printf ">>> Versao atualizada. Avalie rodar 'sudo arch-defender --new' se houver novos binarios SUID/SGID ou servicos.\n"
+    printf ">>> Reinicie o daemon se estiver ativo: 'sudo systemctl restart arch-defender.service'\n"
+}
+
+pre_remove() {
+    systemctl stop arch-defender.service 2>/dev/null || true
+}
+
+post_remove() {
+    systemctl daemon-reload
+}

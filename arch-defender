@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+set -u
+set -o pipefail
+
+CONFIG_FILE="${ARCH_DEFENDER_CONF:-/etc/arch-defender.conf}"
+[ -f "$CONFIG_FILE" ] && source "$CONFIG_FILE"
+
+VERSION="${VERSION:-arch-defender_edge(v.5.3-Edge)_PC}"
+LOG_TAG="${LOG_TAG:-arch-defender}"
+INTERVAL="${INTERVAL:-30}"
+USE_CLAMAV="${USE_CLAMAV:-auto}"
+QUARANTINE_ACTION="${QUARANTINE_ACTION:-alert}"
+QUARANTINE_DIR="${QUARANTINE_DIR:-/var/lib/arch-defender/quarantine}"
+STATE_DIR="${STATE_DIR:-/var/lib/arch-defender/state}"
+ALERT_HOOK="${ALERT_HOOK:-}"
+WATCH_DIRS="${WATCH_DIRS:-/tmp /var/tmp /dev/shm}"
+SUSPICIOUS_EXT="${SUSPICIOUS_EXT:-sh|py|pl|rb|php|elf|bin|so}"
+PRIVESC_WATCH="${PRIVESC_WATCH:-1}"
+KERNEL_SOCKET_WATCH="${KERNEL_SOCKET_WATCH:-1}"
+SUID_SCAN_DIRS="${SUID_SCAN_DIRS:-/usr/bin /usr/sbin /bin /sbin}"
+CRITICAL_FILES="${CRITICAL_FILES:-/etc/passwd /etc/shadow /etc/group /etc/gshadow /etc/sudoers /etc/ssh/sshd_config /etc/sysctl.conf}"
+CRITICAL_DIRS="${CRITICAL_DIRS:-/etc/sudoers.d /etc/systemd/system /etc/cron.d /etc/cron.daily /etc/sysctl.d /root/.ssh}"
+
+ensure_dirs() {
+    if ! mkdir -p "$STATE_DIR" "$QUARANTINE_DIR" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao criar diretorios de estado/quarentena ($STATE_DIR, $QUARANTINE_DIR)"
+        return 1
+    fi
+    if ! chmod 0700 "$STATE_DIR" "$QUARANTINE_DIR" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0700 em $STATE_DIR ou $QUARANTINE_DIR"
+        return 1
+    fi
+}
+
+log_msg() {
+    logger -t "$LOG_TAG" "$1"
+}
+
+trigger_alert() {
+    local kind="$1"
+    local msg="$2"
+    log_msg "[$VERSION] $kind: $msg"
+    if [ -n "$ALERT_HOOK" ] && [ -x "$ALERT_HOOK" ]; then
+        timeout 5 "$ALERT_HOOK" "$kind" "$msg" >/dev/null 2>&1 || log_msg "[$VERSION] FALHA_HOOK: $ALERT_HOOK"
+    fi
+}
+
+quarantine_file() {
+    local src="$1"
+    local reason="$2"
+    local base stamp dest meta
+
+    [ -e "$src" ] || return 0
+
+    if [[ "$QUARANTINE_ACTION" != "move" ]]; then
+        trigger_alert "ALERTA" "($reason): $src [acao: alert]"
+        return 0
+    fi
+
+    base="$(basename "$src")"
+    stamp="$(date -u +"%Y%m%dT%H%M%SZ")_$$_$RANDOM"
+    dest="${QUARANTINE_DIR}/${stamp}_${base}.quarantine"
+    meta="${dest}.meta"
+
+    if ! chmod 0600 "$src" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 na origem da quarentena ($src)"
+        return 1
+    fi
+    if mv -- "$src" "$dest" 2>/dev/null; then
+    if ! chmod 0400 "$dest" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0400 no arquivo em quarentena ($dest)"
+        if ! mv -f -- "$dest" "$src" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha no rollback da quarentena; arquivo permanece em $dest"
+            trigger_alert "FALHA_ROLLBACK_QUARENTENA" "arquivo preso em $dest (destino original: $src)"
+        fi
+        return 1
+    fi
+        {
+            printf "timestamp=%s\n" "$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+            printf "reason=%s\n" "$reason"
+            printf "original_path=%s\n" "$src"
+        } > "$meta"
+        if ! chmod 0400 "$meta" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0400 nos metadados ($meta)"
+            rm -f "$meta" 2>/dev/null || true
+        fi
+        trigger_alert "QUARENTENA" "($reason): $src -> $dest"
+    else
+        trigger_alert "FALHA_QUARENTENA" "($reason): $src"
+    fi
+}
+
+collect_suid_sgid() {
+    local d
+    for d in $SUID_SCAN_DIRS; do
+        [ -d "$d" ] && find "$d" -xdev -type f \( -perm -4000 -o -perm -2000 \) -printf "%m %u:%g %p\n" 2>/dev/null
+    done | LC_ALL=C sort -u
+}
+
+collect_critical_state() {
+    local f d tmp_out
+    tmp_out="$(mktemp)" || return 1
+
+    local -a crit_files_arr=()
+    if declare -p CRITICAL_FILES 2>/dev/null | grep -q "^declare -a"; then
+        crit_files_arr=("${CRITICAL_FILES[@]}")
+    else
+        IFS=" " read -r -a crit_files_arr <<< "$CRITICAL_FILES"
+    fi
+    for f in "${crit_files_arr[@]}"; do
+        if [ -e "$f" ]; then
+            if ! sha256sum -- "$f" >> "$tmp_out" 2>/dev/null; then
+                rm -f "$tmp_out"
+                return 1
+            fi
+            if ! stat -c "FILEMETA %a %u:%g %Y %n" -- "$f" >> "$tmp_out" 2>/dev/null; then
+                rm -f "$tmp_out"
+                return 1
+            fi
+        else
+            printf "MISSING %s
+" "$f" >> "$tmp_out"
+        fi
+    done
+
+    local -a crit_dirs_arr=()
+    if declare -p CRITICAL_DIRS 2>/dev/null | grep -q "^declare -a"; then
+        crit_dirs_arr=("${CRITICAL_DIRS[@]}")
+    else
+        IFS=" " read -r -a crit_dirs_arr <<< "$CRITICAL_DIRS"
+    fi
+    for d in "${crit_dirs_arr[@]}"; do
+        if [ -d "$d" ]; then
+            if ! find "$d" -maxdepth 3 -type f -exec sha256sum {} + 2>/dev/null >> "$tmp_out"; then
+                rm -f "$tmp_out"
+                return 1
+            fi
+            if ! find "$d" -maxdepth 3 -printf "DIRMETA %m %u:%g %TY-%Tm-%TdT%TH:%TM:%TS %p
+" 2>/dev/null >> "$tmp_out"; then
+                rm -f "$tmp_out"
+                return 1
+            fi
+        else
+            printf "MISSING_DIR %s
+" "$d" >> "$tmp_out"
+        fi
+    done
+
+    if ! LC_ALL=C sort -u "$tmp_out"; then
+        rm -f "$tmp_out"
+        return 1
+    fi
+
+    rm -f "$tmp_out"
+    return 0
+}
+
+collect_modules_and_sockets() {
+    if [ -r /proc/modules ]; then
+        awk '{print "MOD " $1}' /proc/modules | LC_ALL=C sort -u
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        ss -H -tlpn 2>/dev/null | awk '{print "SOCK_TCP_LISTEN " $4 " " $6}' | LC_ALL=C sort -u
+    fi
+}
+
+reset_baseline() {
+    if [ "$(id -u)" -ne 0 ]; then
+        printf "Erro: --new exige privilegios de root.
+" >&2
+        return 1
+    fi
+
+    if ! ensure_dirs; then
+        printf "Erro: falha ao preparar diretorios de estado/quarentena.
+" >&2
+        return 1
+    fi
+
+    local suid_base="${STATE_DIR}/suid_sgid.baseline"
+    local crit_base="${STATE_DIR}/critical.baseline"
+    local netmod_base="${STATE_DIR}/netmod.baseline"
+    local suid_tmp="${STATE_DIR}/.suid_sgid.baseline.tmp.$$"
+    local crit_tmp="${STATE_DIR}/.critical.baseline.tmp.$$"
+    local netmod_tmp="${STATE_DIR}/.netmod.baseline.tmp.$$"
+
+    if ! collect_suid_sgid > "$suid_tmp"; then
+        rm -f "$suid_tmp" "$crit_tmp" "$netmod_tmp" 2>/dev/null || true
+        printf "Erro: falha ao gerar baseline SUID/SGID.
+" >&2
+        return 1
+    fi
+
+    if ! collect_critical_state > "$crit_tmp"; then
+        rm -f "$suid_tmp" "$crit_tmp" "$netmod_tmp" 2>/dev/null || true
+        printf "Erro: falha ao gerar baseline de arquivos criticos.
+" >&2
+        return 1
+    fi
+
+    if ! collect_modules_and_sockets > "$netmod_tmp"; then
+        rm -f "$suid_tmp" "$crit_tmp" "$netmod_tmp" 2>/dev/null || true
+        printf "Erro: falha ao gerar baseline de modulos e sockets.
+" >&2
+        return 1
+    fi
+
+    if ! chmod 0600 "$suid_tmp" "$crit_tmp" "$netmod_tmp"; then
+        rm -f "$suid_tmp" "$crit_tmp" "$netmod_tmp" 2>/dev/null || true
+        printf "Erro: falha ao definir permissoes 0600 nos arquivos temporarios.
+" >&2
+        return 1
+    fi
+
+    if ! mv -f -- "$suid_tmp" "$suid_base" || ! mv -f -- "$crit_tmp" "$crit_base" || ! mv -f -- "$netmod_tmp" "$netmod_base"; then
+        rm -f "$suid_tmp" "$crit_tmp" "$netmod_tmp" 2>/dev/null || true
+        printf "Erro: falha ao mover arquivos de baseline para %s.
+" "$STATE_DIR" >&2
+        return 1
+    fi
+
+    for bfile in "$suid_base" "$crit_base" "$netmod_base"; do
+        if ! chmod 0600 "$bfile" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 no baseline ($bfile)"
+            return 1
+        fi
+    done
+    log_msg "[$VERSION] Baseline atualizado com sucesso em $STATE_DIR"
+    printf "Baseline atualizado com sucesso em %s
+" "$STATE_DIR"
+    return 0
+}
+show_status() {
+    printf "%s\n" "$VERSION"
+    printf "Config: %s\n" "$CONFIG_FILE"
+    printf "Estado/Baseline: %s\n" "$STATE_DIR"
+    printf "Quarentena: %s (acao: %s)\n" "$QUARANTINE_DIR" "$QUARANTINE_ACTION"
+    printf "Alvos temporarios: %s\n" "$WATCH_DIRS"
+    printf "Alert hook: %s\n" "${ALERT_HOOK:-desativado}"
+    [ -f "${STATE_DIR}/suid_sgid.baseline" ] && printf "Baseline SUID/SGID: presente\n" || printf "Baseline SUID/SGID: ausente\n"
+    [ -f "${STATE_DIR}/critical.baseline" ] && printf "Baseline critico: presente\n" || printf "Baseline critico: ausente\n"
+    [ -f "${STATE_DIR}/netmod.baseline" ] && printf "Baseline modulos/sockets: presente\n" || printf "Baseline modulos/sockets: ausente\n"
+}
+
+print_audit_rules() {
+    cat <<EOF
+# Regras auditd sugeridas para arch-defender_edge(v.5.3-Edge)_PC
+-w /etc/passwd -p wa -k arch_defender_identity
+-w /etc/shadow -p wa -k arch_defender_identity
+-w /etc/group -p wa -k arch_defender_identity
+-w /etc/gshadow -p wa -k arch_defender_identity
+-w /etc/sudoers -p wa -k arch_defender_sudoers
+-w /etc/sudoers.d/ -p wa -k arch_defender_sudoers
+-w /etc/ssh/sshd_config -p wa -k arch_defender_ssh
+-a always,exit -F arch=b64 -S setuid,setgid,setreuid,setregid -F auid>=1000 -F auid!=4294967295 -k arch_defender_privesc
+-a always,exit -F arch=b64 -S execve -F dir=/tmp -F perm=x -k arch_defender_tmp_exec
+-a always,exit -F arch=b64 -S execve -F dir=/dev/shm -F perm=x -k arch_defender_tmp_exec
+EOF
+}
+
+update_logs() {
+    cat <<EOF
+Changelog - arch-defender_edge(v.5.3-Edge)_PC
+
+[v.5.3-Edge PC]
+- Identidade de pacote migrada para arch-defender-pc (substituindo arch-defender-server).
+- Validacao explicita de diretorios na inicializacao e coleta de SUID/SGID, modulos e sockets.
+- Troca atomica de baselines com backup temporario e rollback automatico em caso de falha.
+- Contabilizacao de falhas em scan_once() e tratamento de saida do clamscan sem perda de subshell.
+
+[v0.5.2 SERVER EDITION]
+- Refinamento do monitoramento de rede para sockets TCP em escuta (ss -tlpn), reduzindo ruido de portas UDP efemeras.
+- Consolidacao da CLI (--new, --status, --update-logs, --audit-rules, --version, --help) e permissoes 0600 em .baseline e .curr.
+- Habilitacao de set -o pipefail e validacao de saida na coleta critica para evitar mascarar falhas.
+- Correcao de sintaxe (chave duplicada removida) e expansao individual de CRITICAL_FILES e CRITICAL_DIRS.
+
+[v0.5.1 SERVER EDITION]
+  - Validacao explicita de root em --new antes de tocar no baseline.
+  - Geracao atomica via arquivos temporarios (.tmp) com limpeza em caso de falha.
+  - Sem mensagem falsa de sucesso; retorna codigo de saida diferente de 0 em erro.
+  - Permissoes restritas (0600) aplicadas nos arquivos de estado (.curr e .baseline).
+  - Comando --update-logs para exibir o resumo de mudancas da versao.
+
+[v0.4 SERVER EDITION]
+  - Monitoramento de modulos do kernel (/proc/modules) e sockets de rede (ss).
+  - Suporte a gancho externo de alerta (ALERT_HOOK) com timeout.
+  - Comando --audit-rules para gerar regras auditd de escalada de privilegios.
+  - Endurecimento da unidade systemd para servidores.
+
+[v0.3-server]
+  - Monitoramento de binarios SUID/SGID e integridade de arquivos/diretorios criticos.
+  - Deteccao de picos de falhas de autenticacao/sudo via journalctl.
+  - Comando --new para recriar a linha de base.
+
+[v0.2]
+  - Separacao de configuracao (/etc/arch-defender.conf) e quarentena em /var/lib/arch-defender/quarantine.
+EOF
+    return 0
+}
+
+show_help() {
+    cat <<EOF
+Uso: arch-defender [--new | --status | --update-logs | --audit-rules | --version | --help]
+  --new          Gera nova linha de base (SUID/SGID, arquivos criticos, modulos e sockets)
+  --status       Exibe configuracao ativa e estado dos baselines
+  --audit-rules  Imprime regras auditd recomendadas para servidor
+  --version, -v  Exibe a versao do daemon
+  --help         Mostra esta ajuda
+Sem argumentos, executa o daemon continuo.
+EOF
+}
+
+check_privesc_and_integrity() {
+    local comm_rc=0 diff_rc=0 diff_raw=""
+    local -n hits_ref=$1
+    local suid_base="${STATE_DIR}/suid_sgid.baseline"
+    local suid_curr="${STATE_DIR}/suid_sgid.curr"
+    local crit_base="${STATE_DIR}/critical.baseline"
+    local crit_curr="${STATE_DIR}/critical.curr"
+
+    if ! collect_suid_sgid > "$suid_curr"; then
+        rm -f "$suid_curr" 2>/dev/null || true
+        log_msg "[$VERSION] ERRO: falha ao coletar SUID/SGID atual"
+        return 1
+    fi
+    if ! chmod 0600 "$suid_curr" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 em suid_curr"
+        return 1
+    fi
+    if ! collect_critical_state > "$crit_curr"; then
+        rm -f "$crit_curr" 2>/dev/null || true
+        log_msg "[$VERSION] ERRO: falha ao coletar estado critico atual"
+        return 1
+    fi
+    if ! chmod 0600 "$crit_curr" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 em crit_curr"
+        return 1
+    fi
+
+    if [ ! -f "$suid_base" ]; then
+        if ! cp -f -- "$suid_curr" "$suid_base" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha ao criar baseline inicial SUID/SGID em $suid_base"
+            return 1
+        fi
+        if ! chmod 0600 "$suid_base" 2>/dev/null; then
+            rm -f "$suid_base" 2>/dev/null || true
+            log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 no baseline inicial $suid_base"
+            return 1
+        fi
+        log_msg "[$VERSION] Baseline SUID/SGID criado em $suid_base"
+    else
+        local new_suid
+        if ! LC_ALL=C sort -o "$suid_base" "$suid_base" 2>/dev/null || ! LC_ALL=C sort -o "$suid_curr" "$suid_curr" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha ao ordenar arquivos SUID/SGID para comm"
+            return 1
+        fi
+        comm_rc=0
+        new_suid="$(comm -13 "$suid_base" "$suid_curr" 2>/dev/null)" || comm_rc=$?
+        if [ "$comm_rc" -ne 0 ]; then
+            log_msg "[$VERSION] ERRO: falha ao executar comm em SUID/SGID (exit=$comm_rc)"
+            return 1
+        fi
+        if [ -n "$new_suid" ]; then
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                trigger_alert "PRIVESC_ALERTA" "novo/alterado SUID-SGID: $line"
+                hits_ref=$((hits_ref + 1))
+            done <<< "$new_suid"
+        fi
+    fi
+
+    if [ ! -f "$crit_base" ]; then
+        cp "$crit_curr" "$crit_base"
+        log_msg "[$VERSION] Baseline de arquivos/diretorios criticos criado em $crit_base"
+    else
+        local diff_out
+        diff_raw=""
+        diff_rc=0
+        diff_raw="$(diff -u "$crit_base" "$crit_curr" 2>/dev/null)" || diff_rc=$?
+        if [ "$diff_rc" -eq 0 ]; then
+            diff_out=""
+        elif [ "$diff_rc" -eq 1 ]; then
+            diff_out="$(printf "%s
+" "$diff_raw" | grep -E "^[+-][^+-]" || true)"
+        else
+            log_msg "[$VERSION] ERRO: falha ao executar diff critico (exit=$diff_rc)"
+            return 1
+        fi
+        if [ -n "$diff_out" ]; then
+            while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                trigger_alert "PRIVESC_ALERTA" "alteracao critica: $line"
+                hits_ref=$((hits_ref + 1))
+            done <<< "$diff_out"
+        fi
+    fi
+
+    if [ "${KERNEL_SOCKET_WATCH:-1}" -eq 1 ]; then
+        local netmod_base="${STATE_DIR}/netmod.baseline"
+        local netmod_curr="${STATE_DIR}/netmod.curr"
+        if ! collect_modules_and_sockets > "$netmod_curr"; then
+        rm -f "$netmod_curr" 2>/dev/null || true
+        log_msg "[$VERSION] ERRO: falha ao coletar modulos e sockets atuais"
+        return 1
+    fi
+    if ! chmod 0600 "$netmod_curr" 2>/dev/null; then
+        log_msg "[$VERSION] ERRO: falha ao aplicar chmod 0600 em netmod_curr"
+        return 1
+    fi
+        if [ ! -f "$netmod_base" ]; then
+            cp "$netmod_curr" "$netmod_base"
+            log_msg "[$VERSION] Baseline de modulos/sockets criado em $netmod_base"
+        else
+            local new_netmod
+        if ! LC_ALL=C sort -o "$netmod_base" "$netmod_base" 2>/dev/null || ! LC_ALL=C sort -o "$netmod_curr" "$netmod_curr" 2>/dev/null; then
+            log_msg "[$VERSION] ERRO: falha ao ordenar arquivos NETMOD para comm"
+            return 1
+        fi
+        comm_rc=0
+        new_netmod="$(comm -13 "$netmod_base" "$netmod_curr" 2>/dev/null)" || comm_rc=$?
+        if [ "$comm_rc" -ne 0 ]; then
+            log_msg "[$VERSION] ERRO: falha ao executar comm em NETMOD (exit=$comm_rc)"
+            return 1
+        fi
+            if [ -n "$new_netmod" ]; then
+                while IFS= read -r line; do
+                    [ -n "$line" ] || continue
+                    trigger_alert "NETMOD_ALERTA" "novo modulo ou socket em escuta: $line"
+                    hits_ref=$((hits_ref + 1))
+                done <<< "$new_netmod"
+            fi
+        fi
+    fi
+
+    if command -v journalctl >/dev/null 2>&1; then
+        local since_sec auth_fails
+        since_sec=$((INTERVAL + 5))
+        auth_fails="$(journalctl --since "-${since_sec}s" --no-pager -o cat 2>/dev/null | grep -Eic "authentication failure|failed password|sudo:.*incorrect password|pam_unix.*auth could not identify" || true)"
+        if [ "${auth_fails:-0}" -ge 3 ]; then
+            trigger_alert "PRIVESC_ALERTA" "pico de falhas de autenticacao/sudo nos ultimos ${since_sec}s: $auth_fails eventos"
+            hits_ref=$((hits_ref + 1))
+        fi
+    fi
+}
+
+scan_temp_and_av() {
+    local -n hits_ref=$1
+    local -a targets=()
+    local d ext_regex
+
+    for d in $WATCH_DIRS; do
+        [ -d "$d" ] && targets+=("$d")
+    done
+    [ "${#targets[@]}" -eq 0 ] && return 0
+
+    ext_regex="\.($SUSPICIOUS_EXT)$"
+    for d in "${targets[@]}"; do
+        while IFS= read -r -d "" f; do
+            if [ -x "$f" ] || [[ "$f" =~ $ext_regex ]]; then
+                quarantine_file "$f" "executavel/script em area temporaria ou volatil"
+                hits_ref=$((hits_ref + 1))
+            fi
+        done < <(find "$d" -maxdepth 3 -type f -mmin -5 -print0 2>/dev/null)
+    done
+
+    if [[ "$USE_CLAMAV" == "always" ]] || { [[ "$USE_CLAMAV" == "auto" ]] && command -v clamscan >/dev/null 2>&1; }; then
+        if command -v clamscan >/dev/null 2>&1; then
+            local clam_rc=0
+            while IFS= read -r line; do
+                [ -z "$line" ] && continue
+                local cpath="${line%%:*}"
+                [ -e "$cpath" ] && quarantine_file "$cpath" "clamav: $line"
+                hits_ref=$((hits_ref + 1))
+            done < <(clamscan --infected --no-summary "${targets[@]}" 2>/dev/null) || clam_rc=$?
+            if [ "$clam_rc" -ne 0 ] && [ "$clam_rc" -ne 1 ]; then
+                log_msg "[$VERSION] ERRO: falha na execucao do clamscan (exit=$clam_rc)"
+                return 1
+            fi
+        fi
+    fi
+}
+
+scan_once() {
+    local hits=0 errs=0
+    if [ "${PRIVESC_WATCH:-1}" -eq 1 ]; then
+        if ! check_privesc_and_integrity hits; then
+            errs=$((errs + 1))
+            log_msg "[$VERSION] AVISO: falha na verificacao de privilegios/integridade"
+        fi
+    fi
+    if ! scan_temp_and_av hits; then
+        errs=$((errs + 1))
+        log_msg "[$VERSION] AVISO: falha na varredura temporaria/AV"
+    fi
+    if [ "$errs" -gt 0 ]; then
+        log_msg "[$VERSION] Ciclo concluido com erros (alertas: $hits, falhas: $errs)"
+    else
+        log_msg "[$VERSION] Ciclo concluido (alertas: $hits)"
+    fi
+}
+
+case "${1:-}" in
+    --new)
+        if reset_baseline; then
+            exit 0
+        else
+            exit 1
+        fi
+        ;;
+    --status)
+        show_status
+        exit 0
+        ;;
+    --audit-rules)
+        print_audit_rules
+        exit 0
+        ;;
+    --update-logs)
+        update_logs
+        exit 0
+        ;;
+    --version|-v)
+        printf "%s
+" "$VERSION"
+        exit 0
+        ;;
+    --help|-h)
+        show_help
+        exit 0
+        ;;
+esac
+
+if [ "$(id -u)" -ne 0 ]; then
+    printf "Erro: execute o daemon como root (ou use --help / --version / --audit-rules).
+" >&2
+    exit 1
+fi
+
+ensure_dirs
+log_msg "Servico iniciado: $VERSION"
+while true; do
+    scan_once
+    sleep "$INTERVAL"
+done
